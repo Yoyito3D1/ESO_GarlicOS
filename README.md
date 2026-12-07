@@ -1,73 +1,110 @@
-# 🕹️🍄 GARLIC 2.0 Operating System for NDS 
+# GARLIC 2.0: a multitasking OS for the Nintendo DS
 
-## 📋 Project Description
-This project is a basic implementation of the **GARLIC 2.0 operating system** for the Nintendo DS console, programmed entirely in C for ARM.  
-It uses the **GARLIC API** to manage processes, interrupts, and system resources.
+GARLIC is a small educational operating system that runs on the Nintendo DS (ARM946E-S). This repo
+holds my **process manager, written in ARM assembly**: round-robin scheduling on every vertical
+blank, context switching between user and system modes, delayed processes, per-process CPU usage
+and binary semaphores.
 
----
+University project for Estructura de Sistemes Operatius, Universitat Rovira i Virgili.
 
-## 🚀 Main Features
-- Initialization of graphics and file system.  
-- Management of timers and interrupts (VBlank and TIMER0).  
-- Monitoring and printing CPU usage per process.  
-- Loading and execution of "HOLA" and "PONG" programs depending on key press (A or B).  
-- Creation and management of up to 3 concurrent processes.  
-- Controlled termination of processes after a specific time.  
-- Waiting and synchronization with vertical refresh (VBlank).  
-- Functions for graphical display and system status control.
+## Features
 
----
+- Up to 15 user processes plus the OS itself, each in its own slot ("zócalo") with a PCB and a
+  512-byte stack.
+- Preemptive round-robin scheduling: the VBlank interrupt (60 Hz) saves the running process and
+  restores the next one in the READY queue.
+- `GARLIC_delay(n)`: a process sleeps for `n` seconds in a DELAY queue and goes back to READY
+  when its tick count reaches zero.
+- CPU usage per process, recomputed once a second by a `TIMER0` interrupt and drawn in a process
+  table on the second screen.
+- Process creation (`_gp_crearProc`), normal termination and forced kill (`_gp_matarProc`), which
+  removes a process from whichever queue it is in.
+- 8 binary semaphores exposed to programs as `GARLIC_wait` / `GARLIC_signal`.
+- User programs are separate ELF files loaded at run time from the cartridge's NitroFS file
+  system (`nitrofiles/Programas/`).
+- A demo in `main.c`: press **A** to start three `HOLA` processes, or **B** to start three
+  `PONG` processes, then watch the OS kill them and report CPU usage.
 
-## 🛠️ Code Structure and Functions
-- **inicializarSistema()**: Initializes graphics, random seeds, file system, and interrupt configuration.  
-- **porcentajeUso()**: Displays CPU usage per process on the console, synchronized with TIMER0.  
-- **main()**:  
-  - Initializes the system.  
-  - Shows startup messages and user instructions.  
-  - Detects key presses (A or B).  
-  - Loads and creates processes for the corresponding programs.  
-  - Manages process lifecycle (waiting, termination).  
-  - Keeps the system running in an infinite loop.
+## How it works
 
----
+```
+ user program (HOLA.elf, PONG.elf, ...)
+   │ GARLIC_printf(), GARLIC_delay(), GARLIC_wait() ...   GARLIC_API.s
+   │ ldr pc, [r4, #n] with r4 = 0
+   ▼
+ API vector at address 0 (garlic_vectors.s) ──▶ _ga_* routines (garlic_itcm_api.s)
+                                                   │
+ VBlank IRQ ──▶ _gp_IntrMain ──▶ _gp_rsiVBL ───────┤ scheduler, queues, PCBs
+ TIMER0 IRQ ──▶ _gp_rsiTIMER0 (CPU %)              │ (garlic_itcm_proc.s)
+                                                   ▼
+                                     _gd_pcbs[16], _gd_qReady, _gd_qDelay (garlic_dtcm.s)
+```
 
-## 📋 Usage
-1. Compile the project for the NDS platform using the appropriate ARM compiler.  
-2. Copy the binary files for the programs **HOLA** and **PONG** to the file system.  
-3. Run the system on the NDS.  
-4. Press a key:  
-   - **A**: Load and run three instances of the "HOLA" program.  
-   - **B**: Load and run three instances of the "PONG" program.  
-5. The system displays CPU usage and automatically terminates processes after the defined time.  
-6. The system remains in an indefinite wait state at the end.
+On every VBlank, `_gp_rsiVBL`:
 
----
+1. Decrements the tick counters in the DELAY queue and moves expired processes to READY
+   (`_gp_actualizarDelay`).
+2. Increments the global tick count. If nothing is READY, the current process keeps running.
+3. Saves the interrupted process (`_gp_salvarProc`): copies the registers the BIOS pushed on the
+   IRQ stack onto the process's own stack in system mode, and stores `SP`, `PC` and `SPSR` in its
+   PCB. A process that has just called `GARLIC_delay` or blocked on a semaphore is flagged by bit
+   31 of `_gd_pidz` and is not put back in READY.
+4. Restores the first READY process (`_gp_restaurarProc`): the reverse copy, then shifts the
+   queue.
+5. Adds one work tick to the process that now runs, which `TIMER0` later turns into a percentage.
 
-## 🔧 Requirements and Dependencies
-- Nintendo DS console or compatible emulator.  
-- GARLIC API and GARLIC system (ARM-based).  
-- Program files **HOLA** and **PONG** available in the file system.
+A new process gets a hand-built stack frame: 12 zeroed registers, its argument in `r0`, and
+`_gp_terminarProc` as the return address, so returning from `_start` ends the process cleanly.
 
----
+## Design decisions and what I learned
 
-## 📚 References
-This system is an educational exercise for a simplified operating system for embedded environments with limited resources, using interrupts, multitasking, and basic process management.
+**System calls through a fixed jump table.** Programs are compiled and linked on their own
+(`arm-none-eabi-ld --emit-relocs`), so they cannot link against OS symbols. Instead each API stub
+loads `r4 = 0` and jumps through the address table that `garlic_vectors.s` places at address 0.
+Adding a call, such as `wait` and `signal`, means one new table entry and one new stub.
 
----
+**Interrupts off around shared queues.** `_gp_inhibirIRQs` / `_gp_desinhibirIRQs` clear and set
+the `IME` bit while `_gp_retardarProc`, `_gp_matarProc`, `_gp_terminarProc` and the semaphore
+routines change the READY or DELAY queues, so the VBlank handler cannot switch processes in the
+middle of an update.
 
-## 🎯 Objective
-Demonstrate basic process management, interrupt-based synchronization, and utilization of Nintendo DS console resources through a custom operating system.
+**Packed state.** A DELAY entry is one word: slot in the top 8 bits, remaining ticks in the low
+16. `_gd_pidz` packs the PID (top 28 bits) and the slot (low 4 bits), and its bit 31 marks "do not
+requeue". Most of the scheduler code is masking and shifting these words, which taught me to keep
+a register map in the comments of every routine.
 
----
+**Hot code in fast memory.** Interrupt and scheduler code lives in the `.itcm` section and the
+system data in `.dtcm`, the DS's tightly coupled memories, since the scheduler runs 60 times a
+second.
 
-## 📝 Notes
-- Fully developed in ARM with GARLIC API support.  
-- No other languages used.  
-- Ideal for learning about embedded operating systems and low-level programming on portable consoles.
+## Run it locally
 
----
+You need devkitPro with devkitARM and libnds, and the DeSmuME emulator. The Makefiles expect the
+`DEVKITPRO`, `DEVKITARM` and `DESMUME` environment variables.
 
-## 💡 Contact
-For questions or inquiries, open an issue or contact the developer.
+```
+cd GARLIC_API && make                 # GARLIC_API.o, linked into every program
+cd ../GARLIC_Progs/HOLA && make       # HOLA.elf (same for PONG, XF_5, ...)
+cp HOLA.elf ../../GARLIC_OS/nitrofiles/Programas/
+cd ../../GARLIC_OS && make run        # builds GARLIC_OS.nds and opens it in DeSmuME
+```
 
-Enjoy programming! 🍄✨
+`HOLA.elf`, `PONG.elf` and `XF_5.elf` are already in `nitrofiles/Programas/`, so the programs
+only need rebuilding after a change. `make debug` opens the ROM in DeSmuME's GDB stub with Insight
+attached. A built `GARLIC_OS.nds` is also in the repo and can be opened directly in an emulator.
+
+## Project structure
+
+```
+GARLIC_OS/
+  source/garlic_itcm_proc.s   scheduler, context switch, delays, kill, CPU usage, semaphores
+  source/garlic_itcm_api.s    API routines called by user programs
+  source/garlic_itcm_sys.s    number formatting, process table on the second screen
+  source/garlic_dtcm.s        PCBs, queues, stacks, semaphores
+  source/garlic_vectors.s     API jump table at address 0
+  source/main.c               demo: load HOLA or PONG and run three copies
+  obj_files/                  prebuilt memory (ELF loader) and graphics modules
+  nitrofiles/Programas/       user programs loaded at run time
+GARLIC_API/                   API header and assembly stubs for programs
+GARLIC_Progs/                 test programs: HOLA, PONG, XF_5 (Vigenère cipher), CRON, DESC, LABE, PRNT, BORR
+```
